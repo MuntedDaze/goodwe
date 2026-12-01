@@ -1,0 +1,36 @@
+template:
+  - actions:
+      - variables:
+          now_ts: "{{ as_timestamp(now()) }}"
+          previous_source: "{{ states('sensor.home_energy_source') }}"
+          previous_stamp: "{{ state_attr('sensor.home_energy_source', 'inverter_report_timestamp') | float(0) }}"
+          previous_count: "{{ state_attr('sensor.home_energy_source', 'inverter_recovery_count') | int(0) }}"
+          inv_stamp: >-
+            {%- set dt = as_datetime(states('sensor.goodwe_inverter_timestamp'), default=none) -%}
+            {{ as_timestamp(as_local(dt), default=0) if dt is not none else 0 }}
+          inv_meter: "{{ states('sensor.goodwe_inverter_meter_active_power') | float(none) }}"
+          inv_solar: "{{ states('sensor.goodwe_inverter_total_power') | float(none) }}"
+          inv_voltage: "{{ states('sensor.goodwe_inverter_on_grid_l1_voltage') | float(0) }}"
+          hk_stamp: "{{ as_timestamp(states('sensor.energy_meter_last_valid_telemetry'), default=0) }}"
+          hk_grid: "{{ states('sensor.energy_meter_signed_grid_power') | float(none) }}"
+      - variables:
+          inv_valid: >-
+            {{ -5 <= now_ts - inv_stamp <= 60 and inv_meter is not none and inv_solar is not none
+               and inv_solar - inv_meter >= 0 and inv_voltage > 0
+               and is_state('sensor.goodwe_inverter_meter_communication_status', 'Normal') }}
+          hk_valid: >-
+            {{ 0 <= now_ts - hk_stamp <= 150 and hk_grid is not none
+               and is_state('sensor.energy_meter_connection_health', 'receiving') }}
+      - variables:
+          inv_count: >-
+            {% if not inv_valid %}0
+            {% elif previous_count == 0 or inv_stamp < previous_stamp %}1
+            {% elif inv_stamp > previous_stamp %}{{ [previous_count + 1, 3] | min }}
+            {% else %}{{ previous_count }}{% endif %}
+      - variables:
+          selected: >-
+            {% if inv_valid and (previous_source == 'inverter' or not hk_valid or inv_count >= 3) %}inverter
+            {% elif hk_valid %}hk1000
+            {% else %}no_data{% endif %}
+      - variables:
+          selected_grid: "{{ -inv_meter if selected == 'inverter' else hk_grid if selected == 'hk1000' else none }}"
