@@ -70,7 +70,7 @@ class GW6000_DT_Test(DtMock):
         data = self.loop.run_until_complete(self.read_runtime_data())
         self.assertEqual(45, len(data))
 
-        self.sensor_map = {s.id_: s for s in self.sensors()}
+        self.sensor_map = {s.id_: s for s in self.sensors() if s.id_ in data}
 
         self.assertSensor(
             "timestamp",
@@ -670,9 +670,6 @@ class GW50KS_MT_Test(DtMock):
         self.loop.run_until_complete(self.read_device_info())
         data = self.loop.run_until_complete(self.read_runtime_data())
         self.assertEqual(51, len(data))
-
-        for sensor in self.sensors():
-            print(f"self.assertSensor('{sensor.id_}', {data[sensor.id_]}, '{self.sensor_map.get(sensor.id_).unit}', data)")
 
         self.assertSensor(
             "timestamp",
