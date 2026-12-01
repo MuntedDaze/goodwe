@@ -8,6 +8,8 @@
 Library for connecting to GoodWe inverter over local network and retrieving runtime sensor values and configuration
 parameters.
 
+This fork stages the DT meter recovery fix. See the [Home Assistant package and runbook](home_assistant/README.md) for the reproducible build, supported Core release and manual installation.
+
 It has been reported to work with GoodWe ET, EH, BT, BH, ES, EM, BP, DT, MS, D-NS, and XS families of inverters. It
 should work with other inverters as well, as long as they listen on UDP port 8899 or TCP port 502 and respond to one of supported communication protocols.
 In general, if you can connect to your inverter with the official mobile app (SolarGo/PvMaster) over Wi-Fi (not

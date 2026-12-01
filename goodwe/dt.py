@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from time import monotonic
 
 from .const import *
 from .exceptions import InverterError, RequestFailedException, RequestRejectedException
@@ -13,6 +15,10 @@ from .protocol import ProtocolCommand
 from .sensor import *
 
 logger = logging.getLogger(__name__)
+
+_METER_RETRY_INITIAL = 15
+_METER_RETRY_MAX = 300
+_METER_UNSUPPORTED_RETRY_MAX = 900
 
 
 class DT(Inverter):
@@ -151,7 +157,7 @@ class DT(Inverter):
 
     # Inverter's meter data
     # Modbus registers from offset 0x75f3 (30195)
-    __all_sensors_meter: tuple[Sensor, ...] = (
+    __runtime_meter_sensors: tuple[Sensor, ...] = (
         Power4S("meter_active_power", 30195, "Meter Active Power", Kind.GRID),
         Energy4W("meter_e_total_exp", 30197, "Meter Total Energy (export)", Kind.GRID),
         Energy4W("meter_e_total_imp", 30199, "Meter Total Energy (import)", Kind.GRID),
@@ -163,8 +169,12 @@ class DT(Inverter):
         # 30208 Output control status - Japanese models only
         Integer("meter_comm_status", 30209, "Meter Communication Status code"),  # 1 Normal, 2 Disconnected
         Enum2("meter_comm_label", 30209, METER_COMMUNICATION_STATUS, "Meter Communication Status"),
-        Calculated("house_consumption", lambda data: None, "House Consumption", "W", Kind.AC), # calculated and patched in read_runtime_data as we are unable to calculate it from seperate modbus offsets in all_sensors and all_sensors_meter
+        Calculated("house_consumption", lambda data: None, "House Consumption", "W", Kind.AC),
+    )
+    # Register 30210 is outside the runtime meter block. It can still be read directly.
+    meter_sensors = __runtime_meter_sensors + (
         CurrentSmA("leakage_current", 30210, "Leakage Current", Kind.PV),
+    )
         # 30211 repeat of 30197 in U64 instead of U32
         # 30215 repeat of 30199 in U64 instead of U32
         # 30219 Wireless Module AT Instruction Status Log
@@ -173,7 +183,6 @@ class DT(Inverter):
         # 30227 G100 CLS State (UK anti-reflux status)
         # 30228 Grid power monitored by DSPs CT (S32)
         # 30230 String Current Detection Flag - 0 No string current detected, 1 String current detected
-    )
 
     # Modbus registers of inverter settings, offsets are modbus register addresses
     __all_settings: tuple[Sensor, ...] = (
@@ -222,10 +231,12 @@ class DT(Inverter):
         self._READ_RUNNING_DATA: ProtocolCommand = self._read_command(0x7594, 0x0049)
         self._READ_METER_DATA: ProtocolCommand = self._read_command(0x75F3, 0xF)
         self._sensors = self.__all_sensors
-        self._sensors_meter = self.__all_sensors_meter
         self._settings: dict[str, Sensor] = {s.id_: s for s in self.__all_settings}
         self._sensors_map: dict[str, Sensor] | None = None
-        self._has_meter: bool = True
+        self._meter_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
+        self._meter_registers_seen = False
+        self._meter_retry_at = 0.0
+        self._meter_retry_delay = 0
 
     @staticmethod
     def _single_phase_only(s: Sensor) -> bool:
@@ -284,18 +295,53 @@ class DT(Inverter):
     async def read_runtime_data(self) -> dict[str, Any]:
         response = await self._read_from_socket(self._READ_RUNNING_DATA)
         data = self._map_response(response, self._sensors)
-
-        if self._has_meter:
-            try:
-                response = await self._read_from_socket(self._READ_METER_DATA)
-                data.update(self._map_response(response, self._sensors_meter))
-                #patch house_consumption int from all_sensors_meter now that we have values available
-                data["house_consumption"] = abs(data.get("ppv", 0) - data.get("meter_active_power", 0))
-            except (RequestRejectedException, RequestFailedException):
-                logger.info("Meter values not supported, disabling further attempts.")
-                self._has_meter = False
-
+        loop = asyncio.get_running_loop()
+        if self._meter_lock is None or self._meter_lock[0] is not loop:
+            self._meter_lock = (loop, asyncio.Lock())
+        async with self._meter_lock[1]:
+            if monotonic() >= self._meter_retry_at:
+                data.update(await self._read_meter_data(data.get("ppv")))
         return data
+
+    async def _read_meter_data(self, pv_power: int | None) -> dict[str, Any]:
+        try:
+            response = await self._read_from_socket(self._READ_METER_DATA)
+        except (RequestRejectedException, RequestFailedException) as ex:
+            # The runtime block succeeded, so this is not a whole-inverter failure.
+            self._consecutive_failures_count = 0
+            # An illegal address before any valid reply suggests that the block
+            # is unsupported. Probe infrequently so startup/standby can recover.
+            unsupported = (
+                not self._meter_registers_seen
+                and isinstance(ex, RequestRejectedException)
+                and ex.message == ILLEGAL_DATA_ADDRESS
+            )
+            limit = _METER_UNSUPPORTED_RETRY_MAX if unsupported else _METER_RETRY_MAX
+            self._meter_retry_delay = min(
+                limit, max(_METER_RETRY_INITIAL, self._meter_retry_delay * 2)
+            )
+            self._meter_retry_at = monotonic() + self._meter_retry_delay
+            logger.debug(
+                "Meter request failed (%s); retry in %ds", ex.message, self._meter_retry_delay
+            )
+            return {}
+
+        self._meter_registers_seen = True
+        self._meter_retry_at = 0.0
+        self._meter_retry_delay = 0
+        meter = self._map_response(response, self.__runtime_meter_sensors)
+        meter["leakage_current"] = None
+        # A genuine status code of 0 is distinct from an undefined 0xffff word.
+        meter["meter_comm_status"] = read_bytes2(response, 30209)
+        if meter["meter_comm_status"] != 1:
+            # The inverter can return old values even when the meter is disconnected.
+            for sensor in ("meter_active_power", "meter_e_total_exp", "meter_e_total_imp"):
+                meter[sensor] = None
+            meter["meter_comm_label"] = meter["meter_comm_label"] or None
+        meter_power = meter["meter_active_power"]
+        if pv_power is not None and meter_power is not None:
+            meter["house_consumption"] = abs(pv_power - meter_power)
+        return meter
 
     async def read_sensor(self, sensor_id: str) -> Any:
         sensor: Sensor = self._get_sensor(sensor_id)
@@ -412,10 +458,8 @@ class DT(Inverter):
         return self._sensors_map.get(sensor_id)
 
     def sensors(self) -> tuple[Sensor, ...]:
-        result = self._sensors
-        if self._has_meter:
-            result = result + self._sensors_meter
-        return result
+        # Keep discovery stable while the meter is temporarily unreachable.
+        return self._sensors + self.meter_sensors
 
     def settings(self) -> tuple[Sensor, ...]:
         return tuple(self._settings.values())
