@@ -1,3 +1,4 @@
+# Modified for the GoodWe DT meter recovery overlay.
 """Update coordinator for Goodwe."""
 
 from dataclasses import dataclass

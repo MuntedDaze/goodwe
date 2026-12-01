@@ -1,3 +1,4 @@
+# Modified for the GoodWe DT meter recovery overlay.
 """Support for GoodWe inverter via UDP."""
 
 from collections.abc import Callable

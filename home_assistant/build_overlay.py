@@ -15,6 +15,7 @@ CORE_WHEEL_SHA256 = "1812e29d14ae255441427abdbbb14941e753689f7add6c967f9d6075fd9
 LIBRARY_BASE = "66dfcdd9cd947bfd799f2bddb40b4e05ba9db6f6"
 COMPONENT = PurePosixPath("homeassistant/components/goodwe")
 OUTPUT = ROOT / "dist" / f"goodwe-ha-{OVERLAY_VERSION}.zip"
+MODIFIED_NOTICE = "# Modified for the GoodWe DT meter recovery overlay.\n"
 
 
 def build(wheel: Path) -> Path:
@@ -54,8 +55,8 @@ def build(wheel: Path) -> Path:
         original = content.decode("utf-8")
         text = modified_source.read_text(encoding="utf-8") if modified_source.is_file() else original
         text = re.sub(r"(?m)^from goodwe(?=[. ])", "from ._vendor.goodwe", text)
-        if text != original:
-            text = f"# Modified for the GoodWe DT meter recovery overlay.\n{text}"
+        if text != original and not text.startswith(MODIFIED_NOTICE):
+            text = MODIFIED_NOTICE + text
         members[name] = text.encode()
 
     members["UPSTREAM.txt"] = (

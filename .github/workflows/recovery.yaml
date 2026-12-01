@@ -33,7 +33,8 @@ jobs:
         with:
           python-version: '3.14'
       - name: Download tagged Core wheel
-        run: python -m pip download --only-binary=:all: --no-deps --dest .build/wheels homeassistant==2026.11.3
+        run: |
+          python -m pip download --only-binary=:all: --no-deps --dest .build/wheels homeassistant==2026.11.3
       - name: Build and verify the pinned override
         run: |
           python home_assistant/build_overlay.py .build/wheels/homeassistant-2026.11.3-py3-none-any.whl
